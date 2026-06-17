@@ -801,12 +801,25 @@ button:disabled {
 
 .number-table-wrap {
   max-height: 280px;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.number-table {
+  min-width: 0;
+  table-layout: fixed;
+}
+
+.number-table th:first-child,
+.number-table td:first-child {
+  overflow-wrap: anywhere;
+  width: 72%;
 }
 
 .number-table th:last-child,
 .number-table td:last-child {
   text-align: right;
+  width: 28%;
 }
 
 .number-table td strong {
