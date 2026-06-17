@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  var STORAGE_KEY = "cheeez_inventory_demo_v1";
+  var STORAGE_KEY = "cheeez_inventory_live_v1";
   var GITHUB_CONFIG_KEY = "cheeez_inventory_github_config_v1";
   var CLOUD_SYNC_META_KEY = "cheeez_inventory_cloud_sync_meta_v1";
   var CLOUD_SYNC_INTERVAL_MS = 5 * 60 * 1000;
@@ -33,7 +33,6 @@
   var logDate = "";
 
   function seedState() {
-    var now = new Date().toISOString();
     return {
       stores: [
         { id: "office-stock", code: "OFFICE", name: "Office Stock", active: true, type: "office" },
@@ -58,20 +57,7 @@
         { id: "londoners-sticker", name: "Londoners Sticker", type: "merch", price: 3, active: true },
         { id: "gemstone-sticker", name: "Gemstone Sticker", type: "merch", price: 3, active: true }
       ],
-      movements: [
-        initialMovement("tcr", "chdr-1", 12, "opening_stock", "Initial demo stock", "office", now),
-        initialMovement("tcr", "mzr-1", 15, "opening_stock", "Initial demo stock", "office", now),
-        initialMovement("tcr", "londoners-sticker", 60, "opening_stock", "Initial demo stock", "office", now),
-        initialMovement("tcr", "gemstone-sticker", 42, "opening_stock", "Initial demo stock", "office", now),
-        initialMovement("cam", "chdr-1", 8, "opening_stock", "Initial demo stock", "office", now),
-        initialMovement("cam", "mzr-1", 10, "opening_stock", "Initial demo stock", "office", now),
-        initialMovement("cam", "londoners-sticker", 48, "opening_stock", "Initial demo stock", "office", now),
-        initialMovement("cam", "gemstone-sticker", 55, "opening_stock", "Initial demo stock", "office", now),
-        initialMovement("tcr", "paper-opened", 6, "opening_stock", "Initial demo stock", "office", now),
-        initialMovement("cam", "paper-opened", 5, "opening_stock", "Initial demo stock", "office", now),
-        initialMovement("tcr", "big-sleeves", 200, "opening_stock", "Initial demo stock", "office", now),
-        initialMovement("cam", "big-sleeves", 160, "opening_stock", "Initial demo stock", "office", now)
-      ],
+      movements: [],
       thresholds: {}
     };
   }
@@ -898,6 +884,7 @@
     return [
       '<section class="page-heading"><h1>Merch Sales Report</h1><p>Supplies are excluded. Revenue is calculated from merch sale and online sale logs only.</p></section>',
       '<section class="report-controls panel panel-pad"><div class="segmented"><button class="' + (salesScale === "monthly" ? "active" : "") + '" data-sales-scale="monthly">Monthly</button><button class="' + (salesScale === "daily" ? "active" : "") + '" data-sales-scale="daily">Daily</button></div><div class="segmented"><button class="' + (salesMetric === "amount" ? "active" : "") + '" data-sales-metric="amount">Sales Amount</button><button class="' + (salesMetric === "units" ? "active" : "") + '" data-sales-metric="units">Sales Units</button></div><div class="range-controls"><label>From<input data-sales-start type="' + rangeType + '" value="' + escapeHtml(salesStart) + '"></label><label>To<input data-sales-end type="' + rangeType + '" value="' + escapeHtml(salesEnd) + '"></label><button class="button small ghost" data-action="clear-sales-range">Clear range</button></div></section>',
+      salesSummaryIslands(),
       '<section class="panel panel-pad" style="margin-top: 22px;">',
       '<div class="section-title"><div><h2>' + scaleLabel + ' Sales By Product</h2><p>' + metricLabel + ' with product colours.</p></div></div>',
       salesChart("product"),
@@ -907,6 +894,38 @@
       salesChart("store"),
       '</section>'
     ].join("");
+  }
+
+  function salesSummaryIslands() {
+    return [
+      '<div class="grid two sales-summary-grid" style="margin-top: 18px;">',
+      '<section class="panel panel-pad sales-number-island"><div class="section-title"><div><h2>Sold Units By Product</h2></div></div>' + salesSummaryTable("product") + '</section>',
+      '<section class="panel panel-pad sales-number-island"><div class="section-title"><div><h2>Sold Units By Store</h2></div></div>' + salesSummaryTable("store") + '</section>',
+      '</div>'
+    ].join("");
+  }
+
+  function salesSummaryTable(groupBy) {
+    var rows = salesSummaryRows(groupBy);
+    if (!rows.length) return '<p class="empty">No merch sales in this range.</p>';
+    return '<div class="number-table-wrap"><table class="number-table"><thead><tr><th>' + (groupBy === "product" ? "Product" : "Store") + '</th><th>Sold</th></tr></thead><tbody>' + rows.map(function (row) {
+      return '<tr><td>' + escapeHtml(row.label) + '</td><td><strong>' + row.qty + '</strong></td></tr>';
+    }).join("") + '</tbody></table></div>';
+  }
+
+  function salesSummaryRows(groupBy) {
+    var totals = {};
+    filteredSalesMovements().forEach(function (movement) {
+      var item = findItem(movement.itemId);
+      var store = findStore(movement.storeId);
+      var key = groupBy === "product" ? item.name : store.code;
+      totals[key] = (totals[key] || 0) + Math.abs(Number(movement.quantity));
+    });
+    return Object.keys(totals).map(function (key) {
+      return { label: key, qty: totals[key] };
+    }).sort(function (a, b) {
+      return b.qty - a.qty || a.label.localeCompare(b.label);
+    });
   }
 
   function salesMovements() {

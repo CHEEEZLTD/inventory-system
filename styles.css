@@ -791,6 +791,30 @@ button:disabled {
   grid-template-columns: minmax(170px, 0.45fr) minmax(0, 1fr) 92px;
 }
 
+.sales-summary-grid {
+  align-items: start;
+}
+
+.sales-number-island .section-title {
+  margin-bottom: 8px;
+}
+
+.number-table-wrap {
+  max-height: 280px;
+  overflow: auto;
+}
+
+.number-table th:last-child,
+.number-table td:last-child {
+  text-align: right;
+}
+
+.number-table td strong {
+  color: var(--accent);
+  font-size: 28px;
+  line-height: 1;
+}
+
 .grid {
   display: grid;
   gap: 18px;
