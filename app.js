@@ -3,6 +3,8 @@
 
   var STORAGE_KEY = "cheeez_inventory_demo_v1";
   var GITHUB_CONFIG_KEY = "cheeez_inventory_github_config_v1";
+  var CLOUD_SYNC_META_KEY = "cheeez_inventory_cloud_sync_meta_v1";
+  var CLOUD_SYNC_INTERVAL_MS = 5 * 60 * 1000;
   var NOTE_REQUIRED_REASONS = [
     "damaged_lost",
     "gift_free_issue",
@@ -18,6 +20,8 @@
   var state = ensureStateShape(loadState());
   var githubConfig = loadGithubConfig();
   var githubShaCache = {};
+  var cloudSyncMeta = loadCloudSyncMeta();
+  var cloudSyncTimer = null;
   var session = null;
   var currentTab = "overview";
   var currentItemType = "merch";
@@ -134,6 +138,24 @@
     localStorage.setItem(GITHUB_CONFIG_KEY, JSON.stringify(githubConfig));
   }
 
+  function loadCloudSyncMeta() {
+    var raw = localStorage.getItem(CLOUD_SYNC_META_KEY);
+    if (!raw) return { lastPulledAt: "", lastError: "" };
+    try {
+      return Object.assign({ lastPulledAt: "", lastError: "" }, JSON.parse(raw));
+    } catch (error) {
+      return { lastPulledAt: "", lastError: "" };
+    }
+  }
+
+  function saveCloudSyncMeta() {
+    localStorage.setItem(CLOUD_SYNC_META_KEY, JSON.stringify(cloudSyncMeta));
+  }
+
+  function githubConfigured() {
+    return Boolean(githubConfig.owner && githubConfig.repo && githubConfig.branch && githubConfig.token);
+  }
+
   function currentMovementFile() {
     var now = new Date();
     return "data/movements-" + now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0") + ".json";
@@ -187,6 +209,16 @@
       year: "numeric",
       month: "short",
       day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit"
+    });
+  }
+
+  function formatSyncTime(value) {
+    if (!value) return "Not synced yet";
+    return new Date(value).toLocaleString("en-GB", {
+      day: "2-digit",
+      month: "short",
       hour: "2-digit",
       minute: "2-digit"
     });
@@ -315,7 +347,23 @@
       '</div>',
       '</header>',
       content,
+      syncFooter(),
       '</div>'
+    ].join("");
+  }
+
+  function syncFooter() {
+    if (!session) return "";
+    var sourceLabel = session.role === "admin" ? "GitHub" : "Cloud";
+    var status = githubConfigured() ? sourceLabel + " pull active" : sourceLabel + " not connected";
+    var error = cloudSyncMeta.lastError ? '<span class="sync-error">' + escapeHtml(cloudSyncMeta.lastError) + '</span>' : "";
+    return [
+      '<footer class="sync-footer">',
+      '<span>' + status + '</span>',
+      '<span>Last sync: ' + escapeHtml(formatSyncTime(cloudSyncMeta.lastPulledAt)) + '</span>',
+      '<button class="button small ghost" data-action="cloud-sync-now">Sync now</button>',
+      error,
+      '</footer>'
     ].join("");
   }
 
@@ -581,8 +629,26 @@
 
   function lowStockList(rows) {
     if (!rows.length) return '<p class="empty">No low stock items right now.</p>';
-    return '<div class="stock-list">' + rows.map(function (row) {
-      return '<div class="stock-row"><div><strong>' + escapeHtml(row.item.name) + '</strong><small>' + escapeHtml(row.store.code) + ' - threshold ' + row.threshold + '</small></div><span class="qty ' + qtyClass(row.qty) + '">' + row.qty + '</span></div>';
+    rows.sort(function (a, b) {
+      return a.store.code.localeCompare(b.store.code) || (a.qty - b.qty) || a.item.name.localeCompare(b.item.name);
+    });
+    var grouped = {};
+    rows.forEach(function (row) {
+      if (!grouped[row.store.id]) grouped[row.store.id] = { store: row.store, rows: [] };
+      grouped[row.store.id].rows.push(row);
+    });
+    return '<div class="low-stock-groups">' + Object.keys(grouped).map(function (storeId) {
+      var group = grouped[storeId];
+      return [
+        '<section class="low-stock-group">',
+        '<h3>' + escapeHtml(group.store.code) + '<span>' + group.rows.length + ' alert' + (group.rows.length === 1 ? '' : 's') + '</span></h3>',
+        '<div class="stock-list">',
+        group.rows.map(function (row) {
+          return '<div class="stock-row low-stock-alert"><div><strong>' + itemIcon(row.item) + ' ' + escapeHtml(row.item.name) + '</strong><small>Threshold: ' + row.threshold + '</small></div><span class="qty ' + qtyClass(row.qty) + '">' + row.qty + '</span></div>';
+        }).join(""),
+        '</div>',
+        '</section>'
+      ].join("");
     }).join("") + '</div>';
   }
 
@@ -754,13 +820,24 @@
   function settingsPage() {
     return [
       '<section class="page-heading compact-heading"><h1>Admin Settings</h1></section>',
-      '<div class="settings-stack">',
-      '<section class="panel panel-pad"><div class="section-title"><div><h2>Stores Setting</h2></div></div>' + storesPage(true) + '</section>',
-      '<section class="panel panel-pad"><div class="section-title"><div><h2>Items Setting</h2></div></div>' + itemsPage(true) + '</section>',
-      '<section class="panel panel-pad"><div class="section-title"><div><h2>Low Stock Thresholds</h2></div></div>' + thresholdSettingsForm() + '</section>',
-      '<section class="panel panel-pad"><div class="section-title"><div><h2>GitHub Sync</h2></div></div>' + githubSyncForm() + '</section>',
-      '<section class="panel panel-pad"><div class="section-title"><div><h2>Change Admin Password</h2></div></div>' + adminPasswordForm() + '</section>',
+      '<div class="settings-stack settings-accordion">',
+      settingsSection("Stores Setting", storesPage(true), true),
+      settingsSection("Items Setting", itemsPage(true), false),
+      settingsSection("Low Stock Thresholds", thresholdSettingsForm(), false),
+      settingsSection("GitHub Sync", githubSyncForm(), false),
+      settingsSection("Change Admin Password", adminPasswordForm(), false),
       '</div>'
+    ].join("");
+  }
+
+  function settingsSection(title, body, open) {
+    return [
+      '<details class="settings-section panel" ' + (open ? "open" : "") + '>',
+      '<summary><span>' + escapeHtml(title) + '</span></summary>',
+      '<div class="settings-section-body">',
+      body,
+      '</div>',
+      '</details>'
     ].join("");
   }
 
@@ -776,7 +853,7 @@
       '<div class="form-row"><label>Branch</label><input name="branch" value="' + escapeHtml(githubConfig.branch || "main") + '"></div>',
       '<div class="form-row"><label>Fine-grained token</label><input name="token" type="password" autocomplete="off" value="' + escapeHtml(githubConfig.token) + '"></div>',
       '</div>',
-      '<div class="split-actions"><button class="button primary" type="submit">Save sync settings</button><button class="button ghost" type="button" data-action="test-github-sync">Test connection</button><button class="button restock-button" type="button" data-action="pull-github-data">Pull data from GitHub</button></div>',
+      '<div class="split-actions"><button class="button primary" type="submit">Save sync settings</button><button class="button ghost" type="button" data-action="test-github-sync">Test GitHub connection</button><button class="button restock-button" type="button" data-action="pull-github-data">Sync from GitHub</button></div>',
       '<p class="error" data-error></p><p class="success" data-success></p>',
       '</form>'
     ].join("");
@@ -822,11 +899,11 @@
       '<section class="page-heading"><h1>Merch Sales Report</h1><p>Supplies are excluded. Revenue is calculated from merch sale and online sale logs only.</p></section>',
       '<section class="report-controls panel panel-pad"><div class="segmented"><button class="' + (salesScale === "monthly" ? "active" : "") + '" data-sales-scale="monthly">Monthly</button><button class="' + (salesScale === "daily" ? "active" : "") + '" data-sales-scale="daily">Daily</button></div><div class="segmented"><button class="' + (salesMetric === "amount" ? "active" : "") + '" data-sales-metric="amount">Sales Amount</button><button class="' + (salesMetric === "units" ? "active" : "") + '" data-sales-metric="units">Sales Units</button></div><div class="range-controls"><label>From<input data-sales-start type="' + rangeType + '" value="' + escapeHtml(salesStart) + '"></label><label>To<input data-sales-end type="' + rangeType + '" value="' + escapeHtml(salesEnd) + '"></label><button class="button small ghost" data-action="clear-sales-range">Clear range</button></div></section>',
       '<section class="panel panel-pad" style="margin-top: 22px;">',
-      '<div class="section-title"><div><h2>' + scaleLabel + ' Sales By Product</h2><p>' + metricLabel + ' with store colour segments.</p></div></div>',
+      '<div class="section-title"><div><h2>' + scaleLabel + ' Sales By Product</h2><p>' + metricLabel + ' with product colours.</p></div></div>',
       salesChart("product"),
       '</section>',
       '<section class="panel panel-pad" style="margin-top: 18px;">',
-      '<div class="section-title"><div><h2>' + scaleLabel + ' Sales By Store</h2><p>' + metricLabel + ' with product colour segments.</p></div></div>',
+      '<div class="section-title"><div><h2>' + scaleLabel + ' Sales By Store</h2><p>' + metricLabel + ' with store colours.</p></div></div>',
       salesChart("store"),
       '</section>'
     ].join("");
@@ -1041,6 +1118,7 @@
     if (target.dataset.action === "logout") {
       session = null;
       currentTab = "overview";
+      stopCloudAutoSync();
       render();
       return;
     }
@@ -1056,6 +1134,7 @@
     if (target.dataset.action === "export-csv") exportCsv();
     if (target.dataset.action === "test-github-sync") handleGithubTest(target.closest("form"));
     if (target.dataset.action === "pull-github-data") handleGithubPull(target.closest("form"));
+    if (target.dataset.action === "cloud-sync-now") handleCloudSyncNow();
   });
 
   document.addEventListener("change", function (event) {
@@ -1119,6 +1198,8 @@
     session = user;
     currentTab = user.role === "store" ? "merch" : "overview";
     render();
+    startCloudAutoSync();
+    if (githubConfigured()) handleCloudSyncNow(true);
   }
 
   function handleLogFilter(form) {
@@ -1384,6 +1465,7 @@
     }
     saveGithubConfig(config);
     setGithubFormMessage(form, "success", "GitHub sync settings saved on this browser.");
+    startCloudAutoSync();
   }
 
   async function handleGithubTest(form) {
@@ -1413,18 +1495,55 @@
     saveGithubConfig(config);
     setGithubFormMessage(form, "success", "Pulling data from GitHub...");
     try {
-      var stores = await githubReadJson("data/stores.json");
-      var items = await githubReadJson("data/items.json");
-      var thresholds = await githubReadJson("data/thresholds.json");
-      var users = await githubReadJson("data/users.json");
-      var movements = await githubReadJson(currentMovementFile());
-      state = ensureStateShape({ stores: stores, items: items, thresholds: thresholds, users: users, movements: movements });
-      saveState();
+      await pullGithubData();
       setGithubFormMessage(form, "success", "Pulled GitHub data into this browser.");
       setTimeout(render, 700);
     } catch (error) {
       setGithubFormMessage(form, "error", error.message || String(error));
     }
+  }
+
+  async function pullGithubData() {
+    var stores = await githubReadJson("data/stores.json");
+    var items = await githubReadJson("data/items.json");
+    var thresholds = await githubReadJson("data/thresholds.json");
+    var users = await githubReadJson("data/users.json");
+    var movements = await githubReadJson(currentMovementFile());
+    state = ensureStateShape({ stores: stores, items: items, thresholds: thresholds, users: users, movements: movements });
+    cloudSyncMeta.lastPulledAt = new Date().toISOString();
+    cloudSyncMeta.lastError = "";
+    saveCloudSyncMeta();
+    saveState();
+  }
+
+  async function handleCloudSyncNow(silent) {
+    if (!githubConfigured()) {
+      cloudSyncMeta.lastError = "Sync settings are missing.";
+      saveCloudSyncMeta();
+      if (!silent) render();
+      return;
+    }
+    try {
+      await pullGithubData();
+    } catch (error) {
+      cloudSyncMeta.lastError = error.message || String(error);
+      saveCloudSyncMeta();
+    }
+    render();
+  }
+
+  function startCloudAutoSync() {
+    stopCloudAutoSync();
+    if (!githubConfigured()) return;
+    cloudSyncTimer = window.setInterval(function () {
+      handleCloudSyncNow(true);
+    }, CLOUD_SYNC_INTERVAL_MS);
+  }
+
+  function stopCloudAutoSync() {
+    if (!cloudSyncTimer) return;
+    window.clearInterval(cloudSyncTimer);
+    cloudSyncTimer = null;
   }
 
   function exportCsv() {
