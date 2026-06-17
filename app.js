@@ -2,6 +2,7 @@
   "use strict";
 
   var STORAGE_KEY = "cheeez_inventory_demo_v1";
+  var GITHUB_CONFIG_KEY = "cheeez_inventory_github_config_v1";
   var NOTE_REQUIRED_REASONS = [
     "damaged_lost",
     "gift_free_issue",
@@ -15,6 +16,8 @@
   var PRODUCT_COLORS = ["#2468b2", "#e31c19", "#1f8a57", "#6f5ab7", "#087f83", "#d98b00"];
 
   var state = ensureStateShape(loadState());
+  var githubConfig = loadGithubConfig();
+  var githubShaCache = {};
   var session = null;
   var currentTab = "overview";
   var currentItemType = "merch";
@@ -114,6 +117,53 @@
   function saveState() {
     ensureStateShape(state);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  }
+
+  function loadGithubConfig() {
+    var raw = localStorage.getItem(GITHUB_CONFIG_KEY);
+    if (!raw) return { owner: "", repo: "", branch: "main", token: "" };
+    try {
+      return Object.assign({ owner: "", repo: "", branch: "main", token: "" }, JSON.parse(raw));
+    } catch (error) {
+      return { owner: "", repo: "", branch: "main", token: "" };
+    }
+  }
+
+  function saveGithubConfig(config) {
+    githubConfig = Object.assign({ owner: "", repo: "", branch: "main", token: "" }, config);
+    localStorage.setItem(GITHUB_CONFIG_KEY, JSON.stringify(githubConfig));
+  }
+
+  function currentMovementFile() {
+    var now = new Date();
+    return "data/movements-" + now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0") + ".json";
+  }
+
+  function githubApiUrl(path) {
+    return "https://api.github.com/repos/" + encodeURIComponent(githubConfig.owner) + "/" + encodeURIComponent(githubConfig.repo) + "/contents/" + path + "?ref=" + encodeURIComponent(githubConfig.branch || "main");
+  }
+
+  function githubHeaders() {
+    return {
+      Accept: "application/vnd.github+json",
+      Authorization: "Bearer " + githubConfig.token,
+      "X-GitHub-Api-Version": "2022-11-28"
+    };
+  }
+
+  function decodeBase64Json(content) {
+    var json = decodeURIComponent(escape(atob(content.replace(/\n/g, ""))));
+    return JSON.parse(json);
+  }
+
+  async function githubReadJson(path) {
+    var response = await fetch(githubApiUrl(path), { headers: githubHeaders() });
+    if (!response.ok) {
+      throw new Error("GitHub read failed for " + path + " (" + response.status + ")");
+    }
+    var payload = await response.json();
+    githubShaCache[path] = payload.sha;
+    return decodeBase64Json(payload.content || "");
   }
 
   function defaultThreshold(item) {
@@ -708,8 +758,27 @@
       '<section class="panel panel-pad"><div class="section-title"><div><h2>Stores Setting</h2></div></div>' + storesPage(true) + '</section>',
       '<section class="panel panel-pad"><div class="section-title"><div><h2>Items Setting</h2></div></div>' + itemsPage(true) + '</section>',
       '<section class="panel panel-pad"><div class="section-title"><div><h2>Low Stock Thresholds</h2></div></div>' + thresholdSettingsForm() + '</section>',
+      '<section class="panel panel-pad"><div class="section-title"><div><h2>GitHub Sync</h2></div></div>' + githubSyncForm() + '</section>',
       '<section class="panel panel-pad"><div class="section-title"><div><h2>Change Admin Password</h2></div></div>' + adminPasswordForm() + '</section>',
       '</div>'
+    ].join("");
+  }
+
+  function githubSyncForm() {
+    return [
+      '<form class="form-grid" data-form="github-sync">',
+      '<p class="notice">Paste your new fine-grained token here only in your own browser. It is saved locally on this device and is not added to the project files.</p>',
+      '<div class="grid two">',
+      '<div class="form-row"><label>GitHub owner</label><input name="owner" placeholder="your-github-username-or-org" value="' + escapeHtml(githubConfig.owner) + '"></div>',
+      '<div class="form-row"><label>Data repository</label><input name="repo" placeholder="inventory-system-data" value="' + escapeHtml(githubConfig.repo) + '"></div>',
+      '</div>',
+      '<div class="grid two">',
+      '<div class="form-row"><label>Branch</label><input name="branch" value="' + escapeHtml(githubConfig.branch || "main") + '"></div>',
+      '<div class="form-row"><label>Fine-grained token</label><input name="token" type="password" autocomplete="off" value="' + escapeHtml(githubConfig.token) + '"></div>',
+      '</div>',
+      '<div class="split-actions"><button class="button primary" type="submit">Save sync settings</button><button class="button ghost" type="button" data-action="test-github-sync">Test connection</button><button class="button restock-button" type="button" data-action="pull-github-data">Pull data from GitHub</button></div>',
+      '<p class="error" data-error></p><p class="success" data-success></p>',
+      '</form>'
     ].join("");
   }
 
@@ -921,6 +990,7 @@
     if (type === "thresholds") return handleThresholds(form);
     if (type === "admin-password") return handleAdminPassword(form);
     if (type === "log-filter") return handleLogFilter(form);
+    if (type === "github-sync") return handleGithubSyncSettings(form);
   });
 
   document.addEventListener("click", function (event) {
@@ -984,6 +1054,8 @@
     if (target.dataset.action === "delete-store") handleDeleteStore(target.dataset.storeId);
     if (target.dataset.action === "delete-item") handleDeleteItem(target.dataset.itemId);
     if (target.dataset.action === "export-csv") exportCsv();
+    if (target.dataset.action === "test-github-sync") handleGithubTest(target.closest("form"));
+    if (target.dataset.action === "pull-github-data") handleGithubPull(target.closest("form"));
   });
 
   document.addEventListener("change", function (event) {
@@ -1278,6 +1350,81 @@
     error.textContent = "";
     form.querySelector("[data-success]").textContent = "Admin password changed.";
     form.reset();
+  }
+
+  function readGithubForm(form) {
+    var data = formData(form);
+    return {
+      owner: (data.owner || "").trim(),
+      repo: (data.repo || "").trim(),
+      branch: (data.branch || "main").trim(),
+      token: (data.token || "").trim()
+    };
+  }
+
+  function setGithubFormMessage(form, type, message) {
+    form.querySelector("[data-error]").textContent = type === "error" ? message : "";
+    form.querySelector("[data-success]").textContent = type === "success" ? message : "";
+  }
+
+  function validateGithubConfig(config) {
+    if (!config.owner) return "GitHub owner is required.";
+    if (!config.repo) return "Data repository is required.";
+    if (!config.branch) return "Branch is required.";
+    if (!config.token) return "Token is required.";
+    return "";
+  }
+
+  function handleGithubSyncSettings(form) {
+    var config = readGithubForm(form);
+    var error = validateGithubConfig(config);
+    if (error) {
+      setGithubFormMessage(form, "error", error);
+      return;
+    }
+    saveGithubConfig(config);
+    setGithubFormMessage(form, "success", "GitHub sync settings saved on this browser.");
+  }
+
+  async function handleGithubTest(form) {
+    var config = readGithubForm(form);
+    var error = validateGithubConfig(config);
+    if (error) {
+      setGithubFormMessage(form, "error", error);
+      return;
+    }
+    saveGithubConfig(config);
+    setGithubFormMessage(form, "success", "Testing connection...");
+    try {
+      var stores = await githubReadJson("data/stores.json");
+      setGithubFormMessage(form, "success", "Connection OK. Found " + stores.length + " locations.");
+    } catch (error) {
+      setGithubFormMessage(form, "error", error.message || String(error));
+    }
+  }
+
+  async function handleGithubPull(form) {
+    var config = readGithubForm(form);
+    var error = validateGithubConfig(config);
+    if (error) {
+      setGithubFormMessage(form, "error", error);
+      return;
+    }
+    saveGithubConfig(config);
+    setGithubFormMessage(form, "success", "Pulling data from GitHub...");
+    try {
+      var stores = await githubReadJson("data/stores.json");
+      var items = await githubReadJson("data/items.json");
+      var thresholds = await githubReadJson("data/thresholds.json");
+      var users = await githubReadJson("data/users.json");
+      var movements = await githubReadJson(currentMovementFile());
+      state = ensureStateShape({ stores: stores, items: items, thresholds: thresholds, users: users, movements: movements });
+      saveState();
+      setGithubFormMessage(form, "success", "Pulled GitHub data into this browser.");
+      setTimeout(render, 700);
+    } catch (error) {
+      setGithubFormMessage(form, "error", error.message || String(error));
+    }
   }
 
   function exportCsv() {
