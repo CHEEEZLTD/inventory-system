@@ -1674,7 +1674,9 @@
     saveGithubConfig(config);
     setGithubFormMessage(form, "success", "Pulling data from GitHub...");
     try {
-      await syncPendingMovementsToGithub();
+      await runQueuedGithubWrite(function () {
+        return syncPendingMovementsToGithub();
+      });
       await pullGithubData();
       setGithubFormMessage(form, "success", "Pulled GitHub data into this browser.");
       setTimeout(render, 700);
@@ -1707,7 +1709,9 @@
       return;
     }
     try {
-      await syncPendingMovementsToGithub();
+      await runQueuedGithubWrite(function () {
+        return syncPendingMovementsToGithub();
+      });
       await pullGithubData();
     } catch (error) {
       cloudSyncMeta.lastError = error.message || String(error);
@@ -1716,11 +1720,11 @@
     render();
   }
 
-  function queueGithubWrite(task) {
+  function runQueuedGithubWrite(task) {
     if (!githubConfigured()) {
       cloudSyncMeta.lastError = "Cloud save pending. Sync settings are missing.";
       saveCloudSyncMeta();
-      return;
+      return Promise.resolve();
     }
     githubWriteQueue = githubWriteQueue.catch(function () {
       return null;
@@ -1733,6 +1737,14 @@
     }).catch(function (error) {
       cloudSyncMeta.lastError = error.message || String(error);
       saveCloudSyncMeta();
+      throw error;
+    });
+    return githubWriteQueue;
+  }
+
+  function queueGithubWrite(task) {
+    runQueuedGithubWrite(task).catch(function () {
+      return null;
     });
   }
 
