@@ -495,7 +495,7 @@ button:disabled {
 }
 
 .stock-action-table {
-  min-width: 920px;
+  min-width: 760px;
   width: 100%;
 }
 
@@ -506,14 +506,14 @@ button:disabled {
 
 .stock-action-table th:nth-child(1),
 .stock-action-table td:nth-child(1) {
-  min-width: 230px;
+  min-width: 210px;
 }
 
 .stock-action-table th:nth-child(3),
 .stock-action-table td:nth-child(3),
 .stock-action-table th:nth-child(4),
 .stock-action-table td:nth-child(4) {
-  min-width: 250px;
+  min-width: 210px;
 }
 
 .stock-action-table .qty {
@@ -554,12 +554,13 @@ button:disabled {
 
 .action-cell-form {
   display: grid;
-  gap: 8px;
+  gap: 6px;
+  grid-template-columns: 92px minmax(118px, 1fr) 58px;
 }
 
 .action-save {
   font-size: 14px;
-  min-height: 44px;
+  min-height: 36px;
   width: 100%;
 }
 
@@ -569,6 +570,7 @@ button:disabled {
 }
 
 .action-cell-form select,
+.action-cell-form input,
 .action-cell-form textarea {
   background: #fff;
   border: 1px solid #cfd5dd;
@@ -578,19 +580,115 @@ button:disabled {
   width: 100%;
 }
 
+.action-cell-form .transaction-field,
+.action-cell-form .add-note-button,
+.action-cell-form .note-field,
+.action-cell-form .error,
+.action-cell-form .success {
+  grid-column: 1 / -1;
+}
+
+.action-cell-form .error:empty,
+.action-cell-form .success:empty {
+  display: none;
+}
+
 .action-cell-form textarea {
-  min-height: 58px;
+  min-height: 42px;
   resize: vertical;
 }
 
 .compact-stepper {
-  grid-template-columns: 34px minmax(44px, 1fr) 34px;
+  grid-template-columns: 28px minmax(32px, 1fr) 28px;
 }
 
 .compact-stepper,
 .compact-stepper input,
 .compact-stepper button {
   height: 36px;
+}
+
+.glance-table-wrap {
+  overflow-x: auto;
+}
+
+.glance-table {
+  min-width: 620px;
+}
+
+.glance-table .qty {
+  display: inline-block;
+}
+
+.all-stock-table {
+  min-width: 820px;
+}
+
+.all-stock-table th,
+.all-stock-table td {
+  text-align: center;
+}
+
+.all-stock-table th:first-child,
+.all-stock-table td:first-child,
+.all-stock-table th:nth-child(2),
+.all-stock-table td:nth-child(2) {
+  text-align: left;
+}
+
+.all-stock-table .qty {
+  display: inline-block;
+  font-size: 24px;
+  min-width: 68px;
+}
+
+.all-stock-table .threshold-note {
+  margin-top: 6px;
+}
+
+.store-log-grid {
+  align-items: start;
+}
+
+.compact-log-list {
+  display: grid;
+  gap: 9px;
+}
+
+.compact-log-row {
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: 11px 12px;
+}
+
+.compact-log-row.movement-minus {
+  background: rgba(227, 28, 25, 0.06);
+  border-color: rgba(227, 28, 25, 0.14);
+}
+
+.compact-log-row.movement-plus {
+  background: rgba(31, 138, 87, 0.07);
+  border-color: rgba(31, 138, 87, 0.14);
+}
+
+.compact-log-row strong,
+.compact-log-row small {
+  display: block;
+}
+
+.compact-log-row small {
+  color: var(--muted);
+  margin-top: 3px;
+}
+
+.compact-log-row > span {
+  border-radius: 999px;
+  font-size: 19px;
+  font-weight: 900;
 }
 
 .add-note-button {

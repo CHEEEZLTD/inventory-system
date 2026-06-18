@@ -4,6 +4,7 @@
   var STORAGE_KEY = "cheeez_inventory_live_v1";
   var GITHUB_CONFIG_KEY = "cheeez_inventory_github_config_v1";
   var CLOUD_SYNC_META_KEY = "cheeez_inventory_cloud_sync_meta_v1";
+  var PENDING_MOVEMENTS_KEY = "cheeez_inventory_pending_movements_v1";
   var CLOUD_SYNC_INTERVAL_MS = 5 * 60 * 1000;
   var NOTE_REQUIRED_REASONS = [
     "damaged_lost",
@@ -21,6 +22,8 @@
   var githubConfig = loadGithubConfig();
   var githubShaCache = {};
   var cloudSyncMeta = loadCloudSyncMeta();
+  var pendingGithubMovements = loadPendingGithubMovements();
+  var githubWriteQueue = Promise.resolve();
   var cloudSyncTimer = null;
   var session = null;
   var currentTab = "overview";
@@ -126,11 +129,11 @@
 
   function loadCloudSyncMeta() {
     var raw = localStorage.getItem(CLOUD_SYNC_META_KEY);
-    if (!raw) return { lastPulledAt: "", lastError: "" };
+    if (!raw) return { lastPulledAt: "", lastPushedAt: "", lastError: "" };
     try {
-      return Object.assign({ lastPulledAt: "", lastError: "" }, JSON.parse(raw));
+      return Object.assign({ lastPulledAt: "", lastPushedAt: "", lastError: "" }, JSON.parse(raw));
     } catch (error) {
-      return { lastPulledAt: "", lastError: "" };
+      return { lastPulledAt: "", lastPushedAt: "", lastError: "" };
     }
   }
 
@@ -142,6 +145,21 @@
     return Boolean(githubConfig.owner && githubConfig.repo && githubConfig.branch && githubConfig.token);
   }
 
+  function loadPendingGithubMovements() {
+    var raw = localStorage.getItem(PENDING_MOVEMENTS_KEY);
+    if (!raw) return [];
+    try {
+      var parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (error) {
+      return [];
+    }
+  }
+
+  function savePendingGithubMovements() {
+    localStorage.setItem(PENDING_MOVEMENTS_KEY, JSON.stringify(pendingGithubMovements));
+  }
+
   function currentMovementFile() {
     var now = new Date();
     return "data/movements-" + now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0") + ".json";
@@ -149,6 +167,10 @@
 
   function githubApiUrl(path) {
     return "https://api.github.com/repos/" + encodeURIComponent(githubConfig.owner) + "/" + encodeURIComponent(githubConfig.repo) + "/contents/" + path + "?ref=" + encodeURIComponent(githubConfig.branch || "main");
+  }
+
+  function githubContentUrl(path) {
+    return "https://api.github.com/repos/" + encodeURIComponent(githubConfig.owner) + "/" + encodeURIComponent(githubConfig.repo) + "/contents/" + path;
   }
 
   function githubHeaders() {
@@ -164,6 +186,11 @@
     return JSON.parse(json);
   }
 
+  function encodeBase64Json(data) {
+    var json = JSON.stringify(data, null, 2) + "\n";
+    return btoa(unescape(encodeURIComponent(json)));
+  }
+
   async function githubReadJson(path) {
     var response = await fetch(githubApiUrl(path), { headers: githubHeaders() });
     if (!response.ok) {
@@ -172,6 +199,26 @@
     var payload = await response.json();
     githubShaCache[path] = payload.sha;
     return decodeBase64Json(payload.content || "");
+  }
+
+  async function githubWriteJson(path, data, message) {
+    var body = {
+      message: message,
+      content: encodeBase64Json(data),
+      branch: githubConfig.branch || "main"
+    };
+    if (githubShaCache[path]) body.sha = githubShaCache[path];
+    var response = await fetch(githubContentUrl(path), {
+      method: "PUT",
+      headers: Object.assign({ "Content-Type": "application/json" }, githubHeaders()),
+      body: JSON.stringify(body)
+    });
+    if (!response.ok) {
+      throw new Error("GitHub write failed for " + path + " (" + response.status + ")");
+    }
+    var payload = await response.json();
+    if (payload.content && payload.content.sha) githubShaCache[path] = payload.content.sha;
+    return payload;
   }
 
   function defaultThreshold(item) {
@@ -284,7 +331,7 @@
     return item.type === "merch" ? "🧀" : "📦";
   }
 
-  function addMovement(input) {
+  function addMovement(input, options) {
     var beforeQty = stockFor(input.storeId, input.itemId);
     var afterQty = beforeQty + Number(input.quantity);
     var movement = {
@@ -302,7 +349,41 @@
     };
     state.movements.unshift(movement);
     saveState();
+    if (!options || !options.skipGithubSync) queueMovementWrite([movement]);
     return movement;
+  }
+
+  function addPendingMovements(movements) {
+    movements.forEach(function (movement) {
+      var existingIndex = pendingGithubMovements.findIndex(function (row) { return row.id === movement.id; });
+      if (existingIndex >= 0) {
+        pendingGithubMovements[existingIndex] = movement;
+      } else {
+        pendingGithubMovements.push(movement);
+      }
+    });
+    savePendingGithubMovements();
+  }
+
+  function removePendingMovements(ids) {
+    pendingGithubMovements = pendingGithubMovements.filter(function (movement) {
+      return ids.indexOf(movement.id) < 0;
+    });
+    savePendingGithubMovements();
+  }
+
+  function mergeMovements(remoteMovements, localMovements) {
+    var merged = Array.isArray(remoteMovements) ? remoteMovements.slice() : [];
+    localMovements.forEach(function (movement) {
+      var existingIndex = merged.findIndex(function (row) { return row.id === movement.id; });
+      if (existingIndex >= 0) {
+        merged[existingIndex] = Object.assign({}, merged[existingIndex], movement);
+      } else {
+        merged.unshift(movement);
+      }
+    });
+    merged.sort(function (a, b) { return new Date(b.date) - new Date(a.date); });
+    return merged;
   }
 
   function validateMovement(input, options) {
@@ -341,12 +422,15 @@
   function syncFooter() {
     if (!session) return "";
     var sourceLabel = session.role === "admin" ? "GitHub" : "Cloud";
-    var status = githubConfigured() ? sourceLabel + " pull active" : sourceLabel + " not connected";
+    var pending = pendingGithubMovements.length ? '<span>' + pendingGithubMovements.length + ' pending save' + (pendingGithubMovements.length === 1 ? '' : 's') + '</span>' : "";
+    var status = githubConfigured() ? sourceLabel + " sync active" : sourceLabel + " not connected";
     var error = cloudSyncMeta.lastError ? '<span class="sync-error">' + escapeHtml(cloudSyncMeta.lastError) + '</span>' : "";
     return [
       '<footer class="sync-footer">',
       '<span>' + status + '</span>',
       '<span>Last sync: ' + escapeHtml(formatSyncTime(cloudSyncMeta.lastPulledAt)) + '</span>',
+      '<span>Last save: ' + escapeHtml(formatSyncTime(cloudSyncMeta.lastPushedAt)) + '</span>',
+      pending,
       '<button class="button small ghost" data-action="cloud-sync-now">Sync now</button>',
       error,
       '</footer>'
@@ -391,16 +475,59 @@
   function renderStore() {
     var store = findStore(session.storeId);
     var content = [
-      tabs([{ id: "merch", label: "Merch" }, { id: "supplies", label: "Supplies" }, { id: "history", label: "History Logs" }]),
+      tabs([{ id: "overview", label: "Overview" }, { id: "merch", label: "Merch" }, { id: "supplies", label: "Supplies" }, { id: "history", label: "History Logs" }]),
       '<main class="container">',
       '<section class="page-heading compact-heading"><h1>' + escapeHtml(store.name) + '</h1></section>',
-      currentTab === "history" ? historyPanel({ storeId: store.id }) : storeOverview(store),
+      storePage(store),
       '</main>'
     ].join("");
     qs("#app").innerHTML = shell(content, session.name);
   }
 
-  function storeOverview(store) {
+  function storePage(store) {
+    if (currentTab === "history") return historyPanel({ storeId: store.id });
+    if (currentTab === "overview") return storeOverviewBoard(store);
+    return storeStockControl(store);
+  }
+
+  function storeOverviewBoard(store) {
+    return [
+      '<section class="panel panel-pad">',
+      '<div class="section-title"><div><h2>Stock Level At A Glance</h2></div></div>',
+      stockAtGlanceTable(store.id),
+      '</section>',
+      '<div class="grid two store-log-grid" style="margin-top: 18px;">',
+      '<section class="panel panel-pad"><div class="section-title"><div><h2>Recent Sales Logs</h2></div></div>' + compactMovementList(latestMovements({ storeId: store.id, saleOnly: true, limit: 6 })) + '</section>',
+      '<section class="panel panel-pad"><div class="section-title"><div><h2>Previous History</h2></div></div>' + compactMovementList(latestMovements({ storeId: store.id, limit: 6 })) + '</section>',
+      '</div>'
+    ].join("");
+  }
+
+  function stockAtGlanceTable(storeId) {
+    return [
+      '<div class="table-wrap glance-table-wrap"><table class="glance-table"><thead><tr><th>Item</th><th>Type</th><th>Current</th><th>Low Alert</th><th>Status</th></tr></thead><tbody>',
+      activeItems().map(function (item) {
+        var qty = stockFor(storeId, item.id);
+        var threshold = thresholdFor(storeId, item.id);
+        var status = qty <= 0 ? "No stock" : qty <= threshold ? "Low stock" : "In stock";
+        return '<tr><td class="item-cell"><span class="item-emoji">' + itemIcon(item) + '</span><span><strong>' + escapeHtml(item.name) + '</strong></span></td><td><span class="tag ' + item.type + '">' + item.type + '</span></td><td><span class="qty ' + qtyClass(qty) + '">' + qty + '</span></td><td>' + threshold + '</td><td>' + status + '</td></tr>';
+      }).join(""),
+      '</tbody></table></div>'
+    ].join("");
+  }
+
+  function compactMovementList(rows) {
+    if (!rows.length) return '<p class="empty">No logs yet.</p>';
+    return '<div class="compact-log-list">' + rows.map(function (movement) {
+      var item = findItem(movement.itemId);
+      var store = findStore(movement.storeId);
+      var meta = reasonLabel(movement.reason) + " · " + escapeHtml(store ? store.code : "-") + " · " + formatDate(movement.date);
+      var transaction = movement.transactionId ? '<small>Transaction ID: ' + escapeHtml(movement.transactionId) + '</small>' : '';
+      return '<article class="compact-log-row ' + (Number(movement.quantity) < 0 ? "movement-minus" : "movement-plus") + '"><div><strong>' + escapeHtml(item ? item.name : "-") + '</strong><small>' + meta + '</small>' + transaction + '</div><span>' + signed(movement.quantity) + '</span></article>';
+    }).join("") + '</div>';
+  }
+
+  function storeStockControl(store) {
     var itemType = currentTab === "supplies" ? "supplies" : "merch";
     return [
       stockActionTable({ storeId: store.id, mode: "store", itemType: itemType }),
@@ -575,8 +702,9 @@
       statCard(activeItems().length, "Active stock items"),
       statCard(money(merchRevenue), "Recorded merch revenue"),
       '</div>',
+      '<section class="panel panel-pad" style="margin-top: 18px;"><div class="section-title"><div><h2>All Stock Level At A Glance</h2></div></div>' + allStockAtGlanceTable() + '</section>',
       '<div class="grid two admin-overview-grid" style="margin-top: 18px;">',
-      '<section class="panel panel-pad"><div class="section-title"><div><h2>Stock Overview</h2></div></div>' + storeFolderOverview() + '</section>',
+      '<section class="panel panel-pad"><div class="section-title"><div><h2>Stock Folder View</h2></div></div>' + storeFolderOverview() + '</section>',
       '<section class="panel panel-pad"><div class="section-title"><div><h2>Low Stock Watch</h2></div></div>' + lowStockList(lowStock) + '</section>',
       '</div>'
     ].join("");
@@ -594,6 +722,26 @@
       });
     });
     return '<div class="table-wrap"><table><thead><tr><th>Store</th><th>Item</th><th>Type</th><th>Current</th></tr></thead><tbody>' + rows.join("") + '</tbody></table></div>';
+  }
+
+  function allStockAtGlanceTable() {
+    var stores = activeStores();
+    return [
+      '<div class="table-wrap all-stock-table-wrap"><table class="all-stock-table"><thead><tr><th>Item</th><th>Type</th>',
+      stores.map(function (store) { return '<th>' + escapeHtml(store.code) + '</th>'; }).join(""),
+      '</tr></thead><tbody>',
+      activeItems().map(function (item) {
+        return [
+          '<tr><td class="item-cell"><span class="item-emoji">' + itemIcon(item) + '</span><span><strong>' + escapeHtml(item.name) + '</strong></span></td><td><span class="tag ' + item.type + '">' + item.type + '</span></td>',
+          stores.map(function (store) {
+            var qty = stockFor(store.id, item.id);
+            return '<td><span class="qty ' + qtyClass(qty) + '">' + qty + '</span><small class="threshold-note">Low: ' + thresholdFor(store.id, item.id) + '</small></td>';
+          }).join(""),
+          '</tr>'
+        ].join("");
+      }).join(""),
+      '</tbody></table></div>'
+    ].join("");
   }
 
   function storeFolderOverview() {
@@ -830,7 +978,7 @@
   function githubSyncForm() {
     return [
       '<form class="form-grid" data-form="github-sync">',
-      '<p class="notice">Paste your new fine-grained token here only in your own browser. It is saved locally on this device and is not added to the project files.</p>',
+      '<p class="notice">Paste your fine-grained token here only in your own browser. It needs Contents read/write access to the private data repo and is not added to the project files.</p>',
       '<div class="grid two">',
       '<div class="form-row"><label>GitHub owner</label><input name="owner" placeholder="your-github-username-or-org" value="' + escapeHtml(githubConfig.owner) + '"></div>',
       '<div class="form-row"><label>Data repository</label><input name="repo" placeholder="inventory-system-data" value="' + escapeHtml(githubConfig.repo) + '"></div>',
@@ -1016,6 +1164,9 @@
   function latestMovements(filter) {
     var rows = state.movements.slice();
     if (filter && filter.storeId) rows = rows.filter(function (movement) { return movement.storeId === filter.storeId; });
+    if (filter && filter.saleOnly) rows = rows.filter(function (movement) {
+      return SALE_REASONS.indexOf(movement.reason) >= 0 && movement.quantity < 0;
+    });
     if (logDate) rows = rows.filter(function (movement) { return movement.date.slice(0, 10) === logDate; });
     if (logSearch.trim()) {
       var query = logSearch.trim().toLowerCase();
@@ -1173,6 +1324,7 @@
       if (movement) {
         movement.transactionId = target.value.trim();
         saveState();
+        queueMovementWrite([movement]);
       }
       return;
     }
@@ -1215,7 +1367,7 @@
       }
     }
     session = user;
-    currentTab = user.role === "store" ? "merch" : "overview";
+    currentTab = "overview";
     render();
     startCloudAutoSync();
     if (githubConfigured()) handleCloudSyncNow(true);
@@ -1298,8 +1450,9 @@
     }
     error.textContent = "";
     var note = data.note || "Office stock transfer";
-    addMovement({ storeId: data.fromStore, itemId: data.itemId, quantity: -qty, reason: "transfer_out", note: note });
-    addMovement({ storeId: data.toStore, itemId: data.itemId, quantity: qty, reason: "transfer_in", note: note });
+    var transferOut = addMovement({ storeId: data.fromStore, itemId: data.itemId, quantity: -qty, reason: "transfer_out", note: note }, { skipGithubSync: true });
+    var transferIn = addMovement({ storeId: data.toStore, itemId: data.itemId, quantity: qty, reason: "transfer_in", note: note }, { skipGithubSync: true });
+    queueMovementWrite([transferOut, transferIn]);
     form.querySelector("[data-success]").textContent = "Transfer saved.";
     setTimeout(render, 350);
   }
@@ -1355,6 +1508,7 @@
     state.thresholds[id] = {};
     activeItems().forEach(function (item) { state.thresholds[id][item.id] = defaultThreshold(item); });
     saveState();
+    queueMasterDataWrite(["stores", "users", "thresholds"]);
     form.querySelector("[data-success]").textContent = "Branch created.";
     setTimeout(render, 350);
   }
@@ -1380,6 +1534,7 @@
       state.thresholds[store.id][item.id] = defaultThreshold(item);
     });
     saveState();
+    queueMasterDataWrite(["items", "thresholds"]);
     form.querySelector("[data-success]").textContent = "Item added.";
     setTimeout(render, 350);
   }
@@ -1391,6 +1546,7 @@
     if (!nextPassword) return;
     user.password = nextPassword;
     saveState();
+    queueMasterDataWrite(["users"]);
     alert("Password reset for " + user.username + ".");
   }
 
@@ -1400,6 +1556,7 @@
     if (!confirm("Delete branch " + store.code + "? Historic logs will remain.")) return;
     store.active = false;
     saveState();
+    queueMasterDataWrite(["stores"]);
     render();
   }
 
@@ -1409,6 +1566,7 @@
     if (!confirm("Remove item " + item.name + "? Historic logs will remain.")) return;
     item.active = false;
     saveState();
+    queueMasterDataWrite(["items"]);
     render();
   }
 
@@ -1427,6 +1585,7 @@
     });
     error.textContent = "";
     saveState();
+    queueMasterDataWrite(["thresholds"]);
     form.querySelector("[data-success]").textContent = "Thresholds saved.";
     setTimeout(render, 350);
   }
@@ -1447,6 +1606,7 @@
     var account = findUser(session.id);
     if (account) account.password = data.newPassword;
     saveState();
+    queueMasterDataWrite(["users"]);
     error.textContent = "";
     form.querySelector("[data-success]").textContent = "Admin password changed.";
     form.reset();
@@ -1514,6 +1674,7 @@
     saveGithubConfig(config);
     setGithubFormMessage(form, "success", "Pulling data from GitHub...");
     try {
+      await syncPendingMovementsToGithub();
       await pullGithubData();
       setGithubFormMessage(form, "success", "Pulled GitHub data into this browser.");
       setTimeout(render, 700);
@@ -1528,6 +1689,9 @@
     var thresholds = await githubReadJson("data/thresholds.json");
     var users = await githubReadJson("data/users.json");
     var movements = await githubReadJson(currentMovementFile());
+    if (pendingGithubMovements.length) {
+      movements = mergeMovements(movements, pendingGithubMovements);
+    }
     state = ensureStateShape({ stores: stores, items: items, thresholds: thresholds, users: users, movements: movements });
     cloudSyncMeta.lastPulledAt = new Date().toISOString();
     cloudSyncMeta.lastError = "";
@@ -1543,12 +1707,86 @@
       return;
     }
     try {
+      await syncPendingMovementsToGithub();
       await pullGithubData();
     } catch (error) {
       cloudSyncMeta.lastError = error.message || String(error);
       saveCloudSyncMeta();
     }
     render();
+  }
+
+  function queueGithubWrite(task) {
+    if (!githubConfigured()) {
+      cloudSyncMeta.lastError = "Cloud save pending. Sync settings are missing.";
+      saveCloudSyncMeta();
+      return;
+    }
+    githubWriteQueue = githubWriteQueue.catch(function () {
+      return null;
+    }).then(function () {
+      return task();
+    }).then(function () {
+      cloudSyncMeta.lastPushedAt = new Date().toISOString();
+      cloudSyncMeta.lastError = "";
+      saveCloudSyncMeta();
+    }).catch(function (error) {
+      cloudSyncMeta.lastError = error.message || String(error);
+      saveCloudSyncMeta();
+    });
+  }
+
+  function queueMovementWrite(movements) {
+    addPendingMovements(movements);
+    queueGithubWrite(function () {
+      return syncPendingMovementsToGithub();
+    });
+  }
+
+  async function syncPendingMovementsToGithub(attempt) {
+    if (!pendingGithubMovements.length) return;
+    if (!githubConfigured()) throw new Error("Cloud save pending. Sync settings are missing.");
+    var path = currentMovementFile();
+    try {
+      var remoteMovements = [];
+      try {
+        remoteMovements = await githubReadJson(path);
+      } catch (readError) {
+        if (String(readError.message || readError).indexOf("(404)") < 0) throw readError;
+        githubShaCache[path] = "";
+      }
+      var pendingIds = pendingGithubMovements.map(function (movement) { return movement.id; });
+      var mergedMovements = mergeMovements(remoteMovements, pendingGithubMovements);
+      await githubWriteJson(path, mergedMovements, "Update CHEEEZ inventory movements");
+      state.movements = mergeMovements(mergedMovements, []);
+      removePendingMovements(pendingIds);
+      saveState();
+    } catch (error) {
+      githubShaCache[path] = "";
+      if (!attempt) return syncPendingMovementsToGithub(1);
+      throw error;
+    }
+  }
+
+  function queueMasterDataWrite(files) {
+    queueGithubWrite(function () {
+      return syncMasterDataFiles(files);
+    });
+  }
+
+  async function syncMasterDataFiles(files) {
+    var paths = {
+      stores: { path: "data/stores.json", data: state.stores },
+      items: { path: "data/items.json", data: state.items },
+      thresholds: { path: "data/thresholds.json", data: state.thresholds },
+      users: { path: "data/users.json", data: state.users }
+    };
+    for (var index = 0; index < files.length; index += 1) {
+      var entry = paths[files[index]];
+      if (!entry) continue;
+      await githubReadJson(entry.path);
+      await githubWriteJson(entry.path, entry.data, "Update CHEEEZ inventory " + files[index]);
+    }
   }
 
   function startCloudAutoSync() {
