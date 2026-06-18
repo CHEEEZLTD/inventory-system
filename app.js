@@ -6,6 +6,7 @@
   var CLOUD_SYNC_META_KEY = "cheeez_inventory_cloud_sync_meta_v1";
   var PENDING_MOVEMENTS_KEY = "cheeez_inventory_pending_movements_v1";
   var CLOUD_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+  var GITHUB_CONFLICT_RETRY_MS = 10 * 1000;
   var NOTE_REQUIRED_REASONS = [
     "damaged_lost",
     "gift_free_issue",
@@ -25,6 +26,7 @@
   var pendingGithubMovements = loadPendingGithubMovements();
   var githubWriteQueue = Promise.resolve();
   var cloudSyncTimer = null;
+  var conflictCountdownTimer = null;
   var session = null;
   var currentTab = "overview";
   var currentItemType = "merch";
@@ -129,11 +131,11 @@
 
   function loadCloudSyncMeta() {
     var raw = localStorage.getItem(CLOUD_SYNC_META_KEY);
-    if (!raw) return { lastPulledAt: "", lastPushedAt: "", lastError: "" };
+    if (!raw) return { lastPulledAt: "", lastPushedAt: "", lastError: "", retryAfter: "" };
     try {
-      return Object.assign({ lastPulledAt: "", lastPushedAt: "", lastError: "" }, JSON.parse(raw));
+      return Object.assign({ lastPulledAt: "", lastPushedAt: "", lastError: "", retryAfter: "" }, JSON.parse(raw));
     } catch (error) {
-      return { lastPulledAt: "", lastPushedAt: "", lastError: "" };
+      return { lastPulledAt: "", lastPushedAt: "", lastError: "", retryAfter: "" };
     }
   }
 
@@ -424,17 +426,27 @@
     var sourceLabel = session.role === "admin" ? "GitHub" : "Cloud";
     var pending = pendingGithubMovements.length ? '<span>' + pendingGithubMovements.length + ' pending save' + (pendingGithubMovements.length === 1 ? '' : 's') + '</span>' : "";
     var status = githubConfigured() ? sourceLabel + " sync active" : sourceLabel + " not connected";
-    var error = cloudSyncMeta.lastError ? '<span class="sync-error">' + escapeHtml(cloudSyncMeta.lastError) + '</span>' : "";
+    var retrySeconds = retrySecondsRemaining();
+    var retryNotice = retrySeconds ? '<span class="sync-wait">GitHub is busy. Retrying in ' + retrySeconds + 's.</span>' : "";
+    var error = cloudSyncMeta.lastError && !retrySeconds ? '<span class="sync-error">' + escapeHtml(cloudSyncMeta.lastError) + '</span>' : "";
+    var syncButton = retrySeconds ? '<button class="button small ghost" data-action="cloud-sync-now" disabled>Wait ' + retrySeconds + 's</button>' : '<button class="button small ghost" data-action="cloud-sync-now">Sync now</button>';
     return [
       '<footer class="sync-footer">',
       '<span>' + status + '</span>',
       '<span>Last sync: ' + escapeHtml(formatSyncTime(cloudSyncMeta.lastPulledAt)) + '</span>',
       '<span>Last save: ' + escapeHtml(formatSyncTime(cloudSyncMeta.lastPushedAt)) + '</span>',
       pending,
-      '<button class="button small ghost" data-action="cloud-sync-now">Sync now</button>',
+      syncButton,
+      retryNotice,
       error,
       '</footer>'
     ].join("");
+  }
+
+  function retrySecondsRemaining() {
+    if (!cloudSyncMeta.retryAfter) return 0;
+    var remaining = Math.ceil((new Date(cloudSyncMeta.retryAfter).getTime() - Date.now()) / 1000);
+    return remaining > 0 ? remaining : 0;
   }
 
   function render() {
@@ -1708,6 +1720,10 @@
       if (!silent) render();
       return;
     }
+    if (retrySecondsRemaining()) {
+      if (!silent) render();
+      return;
+    }
     try {
       await runQueuedGithubWrite(function () {
         return syncPendingMovementsToGithub();
@@ -1733,9 +1749,10 @@
     }).then(function () {
       cloudSyncMeta.lastPushedAt = new Date().toISOString();
       cloudSyncMeta.lastError = "";
+      cloudSyncMeta.retryAfter = "";
       saveCloudSyncMeta();
     }).catch(function (error) {
-      cloudSyncMeta.lastError = error.message || String(error);
+      handleGithubWriteError(error);
       saveCloudSyncMeta();
       throw error;
     });
@@ -1778,6 +1795,29 @@
       if (!attempt) return syncPendingMovementsToGithub(1);
       throw error;
     }
+  }
+
+  function handleGithubWriteError(error) {
+    var message = error.message || String(error);
+    if (message.indexOf("(409)") >= 0) {
+      cloudSyncMeta.retryAfter = new Date(Date.now() + GITHUB_CONFLICT_RETRY_MS).toISOString();
+      cloudSyncMeta.lastError = "GitHub is busy saving another update. Please wait 10 seconds; this browser will retry automatically.";
+      scheduleConflictRetry();
+      return;
+    }
+    cloudSyncMeta.lastError = message;
+  }
+
+  function scheduleConflictRetry() {
+    if (conflictCountdownTimer) window.clearInterval(conflictCountdownTimer);
+    conflictCountdownTimer = window.setInterval(function () {
+      if (!retrySecondsRemaining()) {
+        window.clearInterval(conflictCountdownTimer);
+        conflictCountdownTimer = null;
+        if (pendingGithubMovements.length) handleCloudSyncNow(true);
+      }
+      render();
+    }, 1000);
   }
 
   function queueMasterDataWrite(files) {
