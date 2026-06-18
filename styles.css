@@ -495,7 +495,7 @@ button:disabled {
 }
 
 .stock-action-table {
-  min-width: 760px;
+  min-width: 920px;
   width: 100%;
 }
 
@@ -506,14 +506,14 @@ button:disabled {
 
 .stock-action-table th:nth-child(1),
 .stock-action-table td:nth-child(1) {
-  min-width: 210px;
+  min-width: 230px;
 }
 
 .stock-action-table th:nth-child(3),
 .stock-action-table td:nth-child(3),
 .stock-action-table th:nth-child(4),
 .stock-action-table td:nth-child(4) {
-  min-width: 210px;
+  min-width: 250px;
 }
 
 .stock-action-table .qty {
@@ -554,19 +554,18 @@ button:disabled {
 
 .action-cell-form {
   display: grid;
-  gap: 6px;
-  grid-template-columns: 92px minmax(118px, 1fr) 58px;
+  gap: 8px;
 }
 
 .action-save {
   font-size: 14px;
-  min-height: 36px;
+  min-height: 44px;
   width: 100%;
 }
 
 .stock-action-table td:nth-child(3),
 .stock-action-table td:nth-child(4) {
-  vertical-align: bottom;
+  vertical-align: top;
 }
 
 .action-cell-form select,
@@ -580,26 +579,13 @@ button:disabled {
   width: 100%;
 }
 
-.action-cell-form .transaction-field,
-.action-cell-form .add-note-button,
-.action-cell-form .note-field,
-.action-cell-form .error,
-.action-cell-form .success {
-  grid-column: 1 / -1;
-}
-
-.action-cell-form .error:empty,
-.action-cell-form .success:empty {
-  display: none;
-}
-
 .action-cell-form textarea {
-  min-height: 42px;
+  min-height: 58px;
   resize: vertical;
 }
 
 .compact-stepper {
-  grid-template-columns: 28px minmax(32px, 1fr) 28px;
+  grid-template-columns: 34px minmax(44px, 1fr) 34px;
 }
 
 .compact-stepper,
